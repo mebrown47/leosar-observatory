@@ -584,9 +584,9 @@ void leo_demod_push(leo_demod_t *d, const cf_t *x, size_t n) {
 						reset_tracking(d);
 					} else if (!d->pds.locked && d->lock_age_s >= 4.0) {
 						double f_cur = d->omega / (2.0 * M_PI);
-						// Stationary tone with no 0x42BB1F PDS after 4s -> blacklist spur/GEOSAR for 30s
+						// Stationary tone with no 0x42BB1F PDS after 4s -> blacklist spur/GEOSAR for 120s
 						if (fabs(f_cur - d->lock_start_f) < 60.0) {
-							add_blacklist(d, f_cur, (double)d->n_samples / d->fs, 30.0);
+							add_blacklist(d, f_cur, (double)d->n_samples / d->fs, 120.0);
 							reset_tracking(d);
 						}
 					}

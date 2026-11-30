@@ -16,13 +16,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 
 static volatile sig_atomic_t stop_req = 0;
 static void on_sig(int sig) { (void)sig; stop_req = 1; }
 
+static double wall_now_ms(void) {
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+}
+
 typedef struct {
 	double start_ms;         // epoch ms of sample 0 (0 if unknown)
+	int live;                // 1 for live SDR (use wall-clock UTC so multi-day runs never drift)
 	double downlink_hz;      // nominal LEOSAR downlink (1544.5e6)
 	int emit_carrier;        // 1 to emit carrier telemetry records
 	int quiet;
@@ -46,7 +54,8 @@ static void on_msg(const pds_msg_t *m, const leo_telemetry_t *tel, void *vctx) {
 	app_ctx_t *ctx = (app_ctx_t *)vctx;
 	ctx->n_pds_msgs++;
 
-	double rx_ms = ctx->start_ms > 0.0 ? ctx->start_ms + tel->sample_time_s * 1000.0 : 0.0;
+	double rx_ms = ctx->live ? wall_now_ms()
+	             : (ctx->start_ms > 0.0 ? ctx->start_ms + tel->sample_time_s * 1000.0 : 0.0);
 	char utc[64] = "";
 	if (rx_ms > 0.0) fmt_utc_ms(rx_ms, utc);
 
@@ -101,7 +110,8 @@ static void on_tel(const leo_telemetry_t *tel, void *vctx) {
 	if (!ctx->emit_carrier) return;
 	ctx->n_carrier_recs++;
 
-	double rx_ms = ctx->start_ms > 0.0 ? ctx->start_ms + tel->sample_time_s * 1000.0 : 0.0;
+	double rx_ms = ctx->live ? wall_now_ms()
+	             : (ctx->start_ms > 0.0 ? ctx->start_ms + tel->sample_time_s * 1000.0 : 0.0);
 	char utc[64] = "";
 	if (rx_ms > 0.0) fmt_utc_ms(rx_ms, utc);
 
@@ -288,6 +298,7 @@ int main(int argc, char **argv) {
 
 	app_ctx_t ctx = {
 		.start_ms = start_utc_str ? parse_start_utc(start_utc_str) : in->start_ms,
+		.live = in->live,
 		.downlink_hz = downlink_hz,
 		.emit_carrier = carrier_iv > 0.0,
 		.quiet = quiet
@@ -300,7 +311,7 @@ int main(int argc, char **argv) {
 		.acq_snr_db = acq_snr_db,
 		.pll_bw_hz = pll_bw_hz,
 		.tel_interval_s = carrier_iv > 0.0 ? carrier_iv : 1.0,
-		.tel_idle_s = carrier_iv > 0.0 ? fmax(5.0, carrier_iv) : 5.0,
+		.tel_idle_s = carrier_iv > 0.0 ? fmax(30.0, carrier_iv) : 30.0,
 		.chase_L = chase_L,
 		.on_msg = on_msg,
 		.on_tel = on_tel,

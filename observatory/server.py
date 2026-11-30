@@ -50,7 +50,9 @@ def build_overview(con, hours):
     passes = []
     for r in con.execute("""SELECT id, sat, sarp, t_start, t_end, max_el, max_cn0, med_cn0, max_ebn0,
                                    freq_off_hz, dop_rms_hz, msgs_ok, msgs_rt, msgs_pb, uniq_beacons
-                            FROM passes WHERE t_end >= ? ORDER BY t_start DESC LIMIT 100""", (t0,)):
+                            FROM passes
+                            WHERE t_end >= ? AND (sat IS NOT NULL OR msgs_ok > 0 OR (t_end - t_start) >= 15.0)
+                            ORDER BY t_start DESC LIMIT 100""", (t0,)):
         passes.append({
             "id": r[0], "sat": r[1] or "Unknown", "sarp": r[2] or "",
             "t_start": r[3], "t_end": r[4], "dur_s": round((r[4] or 0) - (r[3] or 0), 1),
