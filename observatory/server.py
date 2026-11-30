@@ -199,6 +199,97 @@ def build_beacon_detail(con, bid):
     return {"bid": bid, "hex": hexs, "frame": frame, "geolocs": geos, "bursts": bursts}
 
 
+def build_coverage(con, hours):
+    """Polar sky coverage (10 deg az x 5 deg el) built directly from carrier tracks."""
+    tmax = newest(con)
+    t0 = 0.0 if (hours <= 0 or tmax is None) else (tmax - hours * 3600.0)
+    az_step, el_step = 10, 5
+    cells_acc = {}
+    sat_stats = {}
+    tracks = []
+
+    passes = con.execute("""SELECT id, sat, sarp, t_start, t_end, max_el, max_cn0, med_cn0, msgs_ok
+                            FROM passes
+                            WHERE t_end >= ? AND sat IS NOT NULL
+                            ORDER BY t_start DESC LIMIT 50""", (t0,)).fetchall()
+    for pid, sat, sarp, ts, te, max_el, max_cn0, med_cn0, msgs_ok in passes:
+        st = sat_stats.setdefault(sat, {"sat": sat, "sarp": sarp or "", "passes": 0, "sec": 0,
+                                        "max_cn0": None, "cn0s": [], "msgs": 0, "max_el": None})
+        st["passes"] += 1
+        st["msgs"] += msgs_ok or 0
+        if max_el is not None:
+            st["max_el"] = max_el if st["max_el"] is None else max(st["max_el"], max_el)
+        if max_cn0 is not None:
+            st["max_cn0"] = max_cn0 if st["max_cn0"] is None else max(st["max_cn0"], max_cn0)
+
+        rows = con.execute("""SELECT el, az, cn0_dbhz, ebn0_db, pds_locked
+                              FROM carrier
+                              WHERE pass_id=? AND locked=1 AND el IS NOT NULL AND az IS NOT NULL AND el >= 0
+                              ORDER BY t""", (pid,)).fetchall()
+        arc = []
+        for el_v, az_v, cn0, ebn0, pds_lk in rows:
+            if cn0 is not None and cn0 < 15.0:
+                continue
+            st["sec"] += 1
+            if cn0 is not None:
+                st["cn0s"].append(cn0)
+            arc.append([round(az_v, 1), round(el_v, 1), None if cn0 is None else round(cn0, 1)])
+            ai = int(az_v // az_step) % (360 // az_step)
+            ei = min(int(el_v // el_step), 90 // el_step - 1)
+            k = (ai, ei)
+            c = cells_acc.setdefault(k, {"n": 0, "pds": 0, "cn0_sum": 0.0, "cn0_n": 0, "cn0_max": -99.0, "sats": set()})
+            c["n"] += 1
+            c["pds"] += 1 if pds_lk else 0
+            if cn0 is not None:
+                c["cn0_sum"] += cn0
+                c["cn0_n"] += 1
+                if cn0 > c["cn0_max"]:
+                    c["cn0_max"] = cn0
+            c["sats"].add(sat)
+        if len(arc) >= 2 and len(tracks) < 16:
+            step = max(1, len(arc) // 80)
+            tracks.append({"pass_id": pid, "sat": sat, "pts": arc[::step]})
+
+    cells = []
+    n_az = 360 // az_step
+    horizon = [None] * n_az
+    for (ai, ei), c in cells_acc.items():
+        mean_cn0 = round(c["cn0_sum"] / c["cn0_n"], 1) if c["cn0_n"] else None
+        pds_rate = round(c["pds"] / c["n"], 3) if c["n"] else 0.0
+        cells.append({
+            "az": ai, "el": ei, "n": c["n"], "pds_rate": pds_rate,
+            "cn0": mean_cn0, "cn0_max": round(c["cn0_max"], 1) if c["cn0_n"] else None,
+            "sats": len(c["sats"]),
+        })
+        if mean_cn0 is not None and mean_cn0 >= 26.0:
+            el_deg = ei * el_step
+            if horizon[ai] is None or el_deg < horizon[ai]:
+                horizon[ai] = el_deg
+
+    sats_list = []
+    now_map = {r[0]: {"el": r[1], "az": r[2], "lat": r[3], "lon": r[4]}
+               for r in con.execute("SELECT sat, el, az, lat, lon FROM sat_now")}
+    for sat, st in sorted(sat_stats.items(), key=lambda kv: (-kv[1]["sec"], kv[0])):
+        cn0s = sorted(st["cn0s"])
+        sats_list.append({
+            "sat": sat, "sarp": st["sarp"], "passes": st["passes"], "sec": st["sec"],
+            "max_el": None if st["max_el"] is None else round(st["max_el"], 1),
+            "max_cn0": None if st["max_cn0"] is None else round(st["max_cn0"], 1),
+            "med_cn0": round(cn0s[len(cn0s) // 2], 1) if cn0s else None,
+            "msgs": st["msgs"], "now": now_map.get(sat),
+        })
+    for sat, nv in now_map.items():
+        if sat not in sat_stats:
+            sats_list.append({"sat": sat, "sarp": "", "passes": 0, "sec": 0, "max_el": None,
+                              "max_cn0": None, "med_cn0": None, "msgs": 0, "now": nv})
+
+    return {
+        "station": STATION, "where": WHERE, "newest": tmax, "hours": hours,
+        "az_step": az_step, "el_step": el_step,
+        "cells": cells, "horizon": horizon, "tracks": tracks, "sats": sats_list,
+    }
+
+
 def build_map(con, hours):
     ov = build_overview(con, hours)
     # Include ground tracks for recent passes
@@ -254,6 +345,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/globe":
             self._send_file(os.path.join(HERE, "globe.html"))
             return
+        if u.path == "/coverage":
+            self._send_file(os.path.join(HERE, "coverage.html"))
+            return
         if u.path.startswith("/static/"):
             rel = os.path.normpath(u.path[len("/static/"):]).lstrip("/")
             if ".." in rel.split("/"):
@@ -281,6 +375,9 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/api/map":
                 hours = float(qs.get("hours", ["24"])[0])
                 self._send(200, "application/json", json.dumps(build_map(con, hours)))
+            elif u.path == "/api/coverage":
+                hours = float(qs.get("hours", ["24"])[0])
+                self._send(200, "application/json", json.dumps(build_coverage(con, hours)))
             else:
                 self._send(404, "text/plain", "not found")
         finally:

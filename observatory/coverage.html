@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LEOSAR Coverage</title>
+<style>
+  :root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2b333d;--fg:#e6edf3;--dim:#8b98a5;
+    --accent:#4aa8ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--grid:#242c36;--sat:#7ee787}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 22px;border-bottom:1px solid var(--line);background:var(--panel)}
+  header h1{font-size:18px;margin:0;font-weight:650}
+  header .sub{color:var(--dim);font-size:12.5px}
+  nav.pages{display:flex;gap:4px}
+  nav.pages a{color:var(--dim);text-decoration:none;padding:3px 10px;border-radius:6px;font-size:13px}
+  nav.pages a.on{color:var(--fg);background:var(--panel2)} nav.pages a:hover{color:var(--fg)}
+  header .right{margin-left:auto;display:flex;gap:10px;align-items:center;color:var(--dim);font-size:12px}
+  select{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit;font-size:12.5px}
+  main{padding:16px 22px;max-width:1400px;margin:0 auto}
+  .controls{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
+  .seg{display:flex;gap:4px}
+  .seg button{background:var(--panel);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:4px 11px;font:inherit;font-size:12.5px;cursor:pointer}
+  .seg button.on,.seg button[aria-pressed="true"]{color:var(--fg);background:var(--panel2);border-color:var(--accent)}
+  .wrap{display:grid;grid-template-columns:minmax(0,620px) minmax(0,1fr);gap:16px;align-items:start}
+  @media (max-width:1000px){.wrap{grid-template-columns:minmax(0,1fr)}}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:14px;min-width:0;overflow-x:auto}
+  .panel h2{font-size:13px;margin:0 0 8px;font-weight:600;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  #sky svg{display:block;width:100%;height:auto}
+  svg text.ax{fill:var(--dim);font-size:12px}
+  svg text.sl{fill:var(--sat);font:11px ui-monospace,SFMono-Regular,Menlo,monospace;paint-order:stroke;stroke:#0e1116;stroke-width:3px}
+  .legend{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:12px;margin-top:6px}
+  .legend .bar{flex:1;height:10px;border-radius:5px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:14px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 13px}
+  .card .k{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+  .card .v{font-size:20px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:5px 8px;border-bottom:1px solid #1b2129;vertical-align:middle}
+  th{color:var(--dim);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.5px;white-space:nowrap}
+  td.r,th.r{text-align:right;font-variant-numeric:tabular-nums}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .note{color:var(--dim);font-size:12.5px;line-height:1.55}
+  .note b{color:var(--fg)} .warnc{color:var(--warn)}
+</style>
+</head>
+<body>
+<header>
+  <h1>LEOSAR Observatory<span id="station"></span></h1>
+  <nav class="pages"><a href="./">Tables</a><a href="globe">Globe</a><a href="coverage" class="on">Coverage</a></nav>
+  <span class="sub">1544.5 MHz sky coverage &amp; antenna pattern by azimuth and elevation</span>
+  <span class="right">
+    <label>Window <select id="hours">
+      <option value="6">6 hours</option><option value="24" selected>24 hours</option>
+      <option value="72">3 days</option><option value="168">7 days</option><option value="720">30 days</option><option value="0">everything</option>
+    </select></label>
+    <span id="status">loading…</span>
+  </span>
+</header>
+<main>
+  <div class="controls">
+    <div class="seg" id="mode" role="group" aria-label="Colour by">
+      <button data-m="cn0" class="on">Mean C/N0</button>
+      <button data-m="cn0_max">Peak C/N0</button>
+      <button data-m="pds">PDS Lock %</button>
+      <button data-m="n">Time Tracked</button>
+    </div>
+    <div class="seg"><button id="tracks" aria-pressed="true">Pass arcs</button></div>
+  </div>
+  <div class="wrap">
+    <div class="panel">
+      <div id="sky"></div>
+      <div class="legend"><span id="lo"></span><div class="bar" id="bar"></div><span id="hi"></span></div>
+    </div>
+    <div>
+      <div class="cards" id="cards"></div>
+      <div class="panel">
+        <h2>LEOSAR Satellites</h2>
+        <table><thead><tr><th>Satellite</th><th class="r">Passes</th><th class="r">Tracked</th><th class="r">Max El</th><th class="r">Med / Peak C/N0</th><th class="r">Msgs</th></tr></thead>
+        <tbody id="sats"></tbody></table>
+      </div>
+    </div>
+  </div>
+  <div class="panel note">
+    <b>Reading the plot:</b> the station's sky seen from above (north at top, east right, horizon at rim, zenith at centre), binned in 10° azimuth × 5° elevation cells from locked 1544.5 MHz carrier tracks.
+    <b>Mean / Peak C/N0</b> maps the station's real antenna radiation pattern across the sky (tilted antennas light up on their pointed azimuth).
+    The <span class="warnc">dashed amber line</span> marks the lowest tracked horizon (&ge;26 dB-Hz) per azimuth sector.
+    Green arcs show recent tracked LEOSAR pass trajectories across the sky.
+  </div>
+</main>
+<script>
+const NS = "http://www.w3.org/2000/svg", $ = id => document.getElementById(id);
+let MODE = "cn0", D = null, showTracks = true;
+const VIR = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
+function vir(t) {
+  t = Math.max(0, Math.min(1, t));
+  const x = t * 4, i = Math.min(3, Math.floor(x)), f = x - i, a = VIR[i], b = VIR[i + 1];
+  return "rgb(" + a.map((v, k) => Math.round(v + (b[k] - v) * f)).join(",") + ")";
+}
+function el(tag, attrs, txt) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) if (attrs[k] != null) e.setAttribute(k, attrs[k]);
+  if (txt != null) e.textContent = txt;
+  return e;
+}
+const S = 600, R = 262, C = S / 2;
+function pt(az, e) { const r = R * (90 - e) / 90, a = az * Math.PI / 180; return [C + r * Math.sin(a), C - r * Math.cos(a)]; }
+function sector(az0, az1, e0, e1) {
+  const r0 = R * (90 - e0) / 90, r1 = R * (90 - e1) / 90,
+    p1 = pt(az0, e0), p2 = pt(az1, e0), p3 = pt(az1, e1), p4 = pt(az0, e1), f = v => v.toFixed(1);
+  return `M${f(p1[0])} ${f(p1[1])}A${f(r0)} ${f(r0)} 0 0 1 ${f(p2[0])} ${f(p2[1])}L${f(p3[0])} ${f(p3[1])}A${f(r1)} ${f(r1)} 0 0 0 ${f(p4[0])} ${f(p4[1])}Z`;
+}
+function scale(d) {
+  if (MODE === "cn0") {
+    const xs = d.cells.filter(c => c.cn0 != null).map(c => c.cn0);
+    const lo = xs.length ? Math.min(25, Math.floor(Math.min(...xs))) : 25;
+    const hi = xs.length ? Math.max(lo + 10, Math.ceil(Math.max(...xs))) : 55;
+    return {lo, hi, v: c => c.cn0, lab: v => v.toFixed(0) + " dB-Hz"};
+  }
+  if (MODE === "cn0_max") {
+    const xs = d.cells.filter(c => c.cn0_max != null).map(c => c.cn0_max);
+    const lo = xs.length ? Math.min(25, Math.floor(Math.min(...xs))) : 25;
+    const hi = xs.length ? Math.max(lo + 10, Math.ceil(Math.max(...xs))) : 55;
+    return {lo, hi, v: c => c.cn0_max, lab: v => v.toFixed(0) + " dB-Hz"};
+  }
+  if (MODE === "pds") return {lo: 0, hi: 1, v: c => c.pds_rate, lab: v => Math.round(v * 100) + "%"};
+  const xs = d.cells.map(c => c.n);
+  const hi = xs.length ? Math.max(5, Math.max(...xs)) : 60;
+  return {lo: 0, hi, v: c => c.n, lab: v => Math.round(v) + " s"};
+}
+
+function draw() {
+  const d = D, host = $("sky");
+  host.innerHTML = "";
+  const svg = el("svg", {viewBox: `0 0 ${S} ${S}`, role: "img", "aria-label": "LEOSAR sky coverage plot"});
+  host.appendChild(svg);
+  svg.appendChild(el("circle", {cx: C, cy: C, r: R, fill: "var(--bg)", stroke: "var(--line)"}));
+  const sc = scale(d);
+  for (const c of d.cells) {
+    const az0 = c.az * d.az_step, e0 = c.el * d.el_step, v = sc.v(c);
+    if (v == null) continue;
+    const p = el("path", {
+      d: sector(az0, az0 + d.az_step, e0, Math.min(90, e0 + d.el_step)),
+      fill: vir((v - sc.lo) / (sc.hi - sc.lo)), stroke: "var(--bg)", "stroke-width": 0.6
+    });
+    p.appendChild(el("title", null,
+      `Az ${az0}–${az0 + d.az_step}°, El ${e0}–${e0 + d.el_step}°\n` +
+      `Mean C/N0: ${c.cn0 ?? "—"} dB-Hz (Peak ${c.cn0_max ?? "—"})\n` +
+      `Tracked: ${c.n} s · PDS lock: ${Math.round(c.pds_rate * 100)}%`));
+    svg.appendChild(p);
+  }
+  [0, 30, 60].forEach(e => {
+    svg.appendChild(el("circle", {cx: C, cy: C, r: R * (90 - e) / 90, fill: "none", stroke: "var(--dim)", "stroke-opacity": 0.35, "stroke-dasharray": e ? "2 4" : null}));
+    if (e) svg.appendChild(el("text", {x: C + 4, y: C - R * (90 - e) / 90 - 4, class: "ax"}, e + "°"));
+  });
+  for (let a = 0; a < 360; a += 30) {
+    const p = pt(a, 0);
+    svg.appendChild(el("line", {x1: C, y1: C, x2: p[0], y2: p[1], stroke: "var(--dim)", "stroke-opacity": 0.2}));
+  }
+  [["N", 0], ["E", 90], ["S", 180], ["W", 270]].forEach(([n, a]) => {
+    const p = pt(a, -7);
+    svg.appendChild(el("text", {x: p[0], y: p[1] + 4, "text-anchor": "middle", class: "ax", "font-weight": 600}, n));
+  });
+  // Effective horizon
+  let seg = []; const segs = [];
+  d.horizon.forEach((h, i) => {
+    if (h == null) { if (seg.length) segs.push(seg); seg = []; return; }
+    seg.push(pt(i * d.az_step + d.az_step / 2, h));
+  });
+  if (seg.length) segs.push(seg);
+  for (const s of segs) if (s.length > 1) svg.appendChild(el("polyline", {
+    points: s.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "),
+    fill: "none", stroke: "var(--warn)", "stroke-width": 2, "stroke-dasharray": "6 4"
+  }));
+  // Pass arcs & live satellites
+  if (showTracks) {
+    for (const tr of (d.tracks || [])) {
+      const pts = tr.pts.map(p => pt(p[0], p[1]));
+      svg.appendChild(el("polyline", {
+        points: pts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "),
+        fill: "none", stroke: "var(--sat)", "stroke-width": 1.6, "stroke-opacity": 0.75
+      }));
+    }
+    for (const s of (d.sats || [])) {
+      if (s.now && s.now.el != null && s.now.el >= 0) {
+        const p = pt(s.now.az, s.now.el);
+        svg.appendChild(el("circle", {cx: p[0], cy: p[1], r: 4.5, fill: "var(--sat)", stroke: "#0e1116", "stroke-width": 1.2}));
+        svg.appendChild(el("text", {x: p[0] + 7, y: p[1] + 4, class: "sl"}, s.sat.split(" ")[0]));
+      }
+    }
+  }
+  $("lo").textContent = sc.lab(sc.lo);
+  $("hi").textContent = sc.lab(sc.hi);
+  $("bar").style.background = `linear-gradient(90deg, ${[0,0.25,0.5,0.75,1].map(vir).join(",")})`;
+}
+
+async function load() {
+  const h = $("hours").value;
+  D = await (await fetch(`api/coverage?hours=${h}`)).json();
+  $("station").textContent = D.station ? ` — ${D.station}` : "";
+  $("status").textContent = `${D.cells.length} sky cells · ${D.tracks.length} pass arcs`;
+  const totSec = D.sats.reduce((a, x) => a + x.sec, 0);
+  const peakCn0 = Math.max(0, ...D.sats.map(x => x.max_cn0 || 0));
+  const minHor = D.horizon.filter(x => x != null);
+  $("cards").innerHTML = [
+    ["Sky Cells", D.cells.length],
+    ["Tracked Time", `${Math.round(totSec / 60)}m ${totSec % 60}s`],
+    ["Peak C/N0", peakCn0 ? peakCn0.toFixed(1) + " dB-Hz" : "—"],
+    ["Lowest Horizon", minHor.length ? Math.min(...minHor) + "°" : "—"],
+  ].map(([k, v]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+
+  $("sats").innerHTML = D.sats.map(s => `<tr>
+    <td><b>${s.sat}</b></td>
+    <td class="r">${s.passes}</td>
+    <td class="r mono">${s.sec}s</td>
+    <td class="r mono">${s.max_el != null ? s.max_el + "°" : "—"}</td>
+    <td class="r mono">${s.med_cn0 ?? "—"} / ${s.max_cn0 ?? "—"}</td>
+    <td class="r">${s.msgs}</td>
+  </tr>`).join("") || '<tr><td colspan="6" style="color:var(--dim)">No passes yet.</td></tr>';
+  draw();
+}
+
+$("mode").addEventListener("click", e => {
+  const b = e.target.closest("button[data-m]"); if (!b) return;
+  MODE = b.dataset.m;
+  [...$("mode").children].forEach(x => x.classList.toggle("on", x === b));
+  if (D) draw();
+});
+$("tracks").addEventListener("click", () => {
+  showTracks = !showTracks;
+  $("tracks").setAttribute("aria-pressed", String(showTracks));
+  if (D) draw();
+});
+$("hours").addEventListener("change", load);
+load();
+setInterval(load, 20000);
+</script>
+</body>
+</html>
