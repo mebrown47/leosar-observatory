@@ -1,0 +1,10 @@
+build/
+data/
+__pycache__/
+*.cs16
+*.sigmf-data
+build-install/
+build-install.log
+build-test/
+proto/satid_data/
+proto/tle/

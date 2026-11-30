@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LEOSAR Globe</title>
+<style>
+  :root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2b333d;--fg:#e6edf3;--dim:#8b98a5;
+    --accent:#4aa8ff;--ok:#3fb950;--pb:#c297ff;--abyss:#04080e;--glass:rgba(14,23,36,.82)}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+  .app{display:grid;grid-template-rows:auto 1fr;height:100vh}
+  header{display:flex;align-items:center;gap:14px;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+  header h1{font-size:18px;margin:0;font-weight:650}
+  nav.pages{display:flex;gap:4px}
+  nav.pages a{color:var(--dim);text-decoration:none;padding:3px 10px;border-radius:6px;font-size:13px}
+  nav.pages a.on{color:var(--fg);background:var(--panel2)}
+  header .right{margin-left:auto;display:flex;gap:10px;align-items:center;color:var(--dim);font-size:12px}
+  select{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:4px 8px;color:var(--fg)}
+  .body{display:grid;grid-template-columns:360px 1fr;min-height:0}
+  .side{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line);background:var(--panel)}
+  .side .tools{padding:10px 12px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+  .rows{list-style:none;margin:0;padding:4px;overflow-y:auto;flex:1}
+  .rows li{padding:6px 8px;border-radius:6px;cursor:pointer;display:flex;justify-content:space-between;gap:8px;align-items:center}
+  .rows li:hover{background:#1d2a3a}
+  .mono{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+  .stage{position:relative;min-height:0;background:var(--abyss)}
+  #globe{position:absolute;inset:0}
+  #labels{position:absolute;inset:0;pointer-events:none;z-index:1;overflow:hidden}
+  #labels span{position:absolute;transform:translate(8px,-50%);font:11px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--fg);text-shadow:0 0 3px #000}
+  #labels span.sat{color:#7ee787} #labels span.st{color:#ffd08a}
+  .over{position:absolute;bottom:10px;left:10px;display:flex;gap:6px;padding:6px;background:var(--glass);border:1px solid var(--line);border-radius:10px;z-index:2}
+  .over button{background:var(--panel2);border:1px solid var(--line);color:var(--fg);border-radius:6px;padding:4px 9px;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>LEOSAR Observatory<span id="station"></span></h1>
+    <nav class="pages"><a href="./">Tables</a><a href="globe" class="on">Globe</a></nav>
+    <span class="right">
+      <label>Window <select id="hours">
+        <option value="24" selected>24 hours</option><option value="72">3 days</option>
+        <option value="168">7 days</option><option value="0">everything</option>
+      </select></label>
+      <span id="status">loading…</span>
+    </span>
+  </header>
+  <div class="body">
+    <aside class="side">
+      <div class="tools" id="counts">Loading beacons…</div>
+      <ul class="rows" id="rows"></ul>
+    </aside>
+    <div class="stage">
+      <div id="globe"></div>
+      <div id="labels"></div>
+      <div class="over">
+        <button onclick="globe.zoom(0.75)">+</button>
+        <button onclick="globe.zoom(1.33)">−</button>
+        <button onclick="globe.reset()">Reset</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script type="module">
+import {Globe} from './static/globe.js';
+const $ = id => document.getElementById(id);
+let labelItems = [];
+const globe = new Globe($('globe'), {
+  onPick: it => { if (it) { globe.select(it.id); globe.flyTo(it.lat, it.lon, 1.8); } },
+  onView: () => renderLabels(),
+});
+window.globe = globe;
+
+function renderLabels() {
+  const el = $('labels');
+  el.innerHTML = '';
+  for (const it of labelItems) {
+    const p = globe.screenOf(it.lat, it.lon);
+    if (!p) continue;
+    const s = document.createElement('span');
+    s.className = it.cls || '';
+    s.style.left = p.x + 'px';
+    s.style.top = p.y + 'px';
+    s.textContent = it.label;
+    el.appendChild(s);
+  }
+}
+
+async function load() {
+  const h = $('hours').value;
+  const d = await (await fetch(`api/map?hours=${h}`)).json();
+  $('station').textContent = d.station ? ` — ${d.station}` : '';
+  const items = [];
+  labelItems = [];
+  const rows = [];
+
+  if (d.where) {
+    items.push({id: 'station', lat: d.where.lat, lon: d.where.lon, color: '#ffd08a', size: 11, shape: 1});
+    labelItems.push({lat: d.where.lat, lon: d.where.lon, label: d.station || 'Station', cls: 'st'});
+  }
+  for (const s of (d.sats || [])) {
+    items.push({id: 'sat:' + s.sat, lat: s.lat, lon: s.lon, color: '#7ee787', size: 10, shape: 2});
+    labelItems.push({lat: s.lat, lon: s.lon, label: s.sat, cls: 'sat'});
+  }
+  let nPos = 0;
+  for (const b of (d.beacons || [])) {
+    const la = b.lat != null ? b.lat : (b.geoloc ? b.geoloc.lat : null);
+    const lo = b.lon != null ? b.lon : (b.geoloc ? b.geoloc.lon : null);
+    const isGps = b.lat != null;
+    if (la != null && lo != null) {
+      nPos++;
+      const col = b.orbitography ? '#f0c674' : (b.rt ? '#3fb950' : (isGps ? '#4aa8ff' : '#c297ff'));
+      items.push({id: b.bid, lat: la, lon: lo, color: col, size: isGps ? 9 : 8, shape: isGps ? 0 : 2});
+      labelItems.push({lat: la, lon: lo, label: b.bid.slice(-6)});
+      rows.push(`<li onclick="globe.select('${b.bid}');globe.flyTo(${la},${lo},1.7)">
+        <div><b class="mono">${b.bid}</b><div style="font-size:11px;color:var(--dim)">${b.btype} · ${b.country_name || ''} ${isGps ? '(GPS)' : '(Doppler)'}</div></div>
+        <span class="mono" style="color:var(--dim)">${b.bursts}×</span></li>`);
+    }
+  }
+  globe.setItems(items);
+  globe.setTracks((d.tracks || []).map(tr => ({color: '#3fb950', points: tr.points})));
+  $('counts').textContent = `${nPos} positioned beacons · ${(d.sats || []).length} LEOSAR satellites · ${(d.tracks || []).length} pass tracks`;
+  $('rows').innerHTML = rows.join('') || '<li style="color:var(--dim)">No positioned beacons yet.</li>';
+  $('status').textContent = `${d.beacons.length} beacons`;
+  renderLabels();
+}
+
+$('hours').addEventListener('change', load);
+load();
+setInterval(load, 20000);
+</script>
+</body>
+</html>
