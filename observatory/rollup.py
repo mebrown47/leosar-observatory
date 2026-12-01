@@ -192,21 +192,26 @@ def open_jsonl(path):
     return gzip.open(path, "rb") if path.endswith(".gz") else open(path, "rb")
 
 
-def find_or_create_pass(con, t):
-    r = con.execute("SELECT id, t_start, t_end FROM passes WHERE t_end >= ? AND t_start <= ? ORDER BY t_end DESC LIMIT 1",
-                    (t - PASS_GAP_S, t + PASS_GAP_S)).fetchone()
-    if r:
-        pid, ts, te = r
-        if t < ts or t > te:
-            con.execute("UPDATE passes SET t_start=?, t_end=? WHERE id=?", (min(ts, t), max(te, t), pid))
-        return pid
-    cur = con.execute("INSERT INTO passes (t_start, t_end) VALUES (?, ?)", (t, t))
-    return cur.lastrowid
+def msg_is_clean(rec):
+    """Filter out low-Eb/N0 Chase-II noise hallucinations while keeping true weak-edge decodes."""
+    bch1 = rec.get("bch1_flips")
+    if bch1 is None:
+        return True
+    tp = bool(rec.get("time_par_ok"))
+    dp = bool(rec.get("dop_par_ok"))
+    if bch1 <= 1:
+        return True
+    if bch1 == 2:
+        return tp or dp
+    if bch1 == 3:
+        eb = rec.get("dl_ebn0_db")
+        return tp and dp and (eb is None or eb >= -0.5)
+    return False
 
 
 def ingest_files(con, files, dec406_tool, verbose=False):
     seen_frames = set()
-    n_car = n_msg = 0
+    n_car = n_msg = n_skip = 0
     for path in sorted(files):
         ap = os.path.abspath(path)
         try:
@@ -233,11 +238,10 @@ def ingest_files(con, files, dec406_tool, verbose=False):
                 rtype = rec.get("type")
                 if rtype == "carrier":
                     locked = 1 if rec.get("locked") else 0
-                    pid = find_or_create_pass(con, t) if locked else None
                     con.execute("""INSERT OR REPLACE INTO carrier
                         (t, pass_id, locked, pds_locked, doppler_hz, rate_hz_s, cn0_dbhz, ebn0_db, mod_idx_rad, bit_rate_hz)
-                        VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                        (t, pid, locked, 1 if rec.get("pds_locked") else 0,
+                        VALUES (?,NULL,?,?,?,?,?,?,?,?)""",
+                        (t, locked, 1 if rec.get("pds_locked") else 0,
                          rec.get("doppler_hz"), rec.get("rate_hz_s"), rec.get("cn0_dbhz"),
                          rec.get("ebn0_db"), rec.get("mod_idx_rad"), rec.get("bit_rate_hz")))
                     n_car += 1
@@ -245,7 +249,11 @@ def ingest_files(con, files, dec406_tool, verbose=False):
                     hexs = rec.get("hex")
                     if not hexs:
                         continue
-                    pid = find_or_create_pass(con, t)
+                    if not msg_is_clean(rec):
+                        n_skip += 1
+                        continue
+                    # Temporary negative 30-min bucket pass_id until segment_passes maps to real pass id
+                    tmp_pid = -(int(t // 1800) + 1)
                     bid = fgb_bid(hexs)
                     ensure_frame(con, hexs, dec406_tool, seen_frames)
                     t_burst = None
@@ -260,7 +268,7 @@ def ingest_files(con, files, dec406_tool, verbose=False):
                          realtime, latest, f_406_hz, pe_dbm, sno_dbhz, time_raw, time_par_ok, dop_par_ok,
                          bch1_flips, bch2_flips, dl_cn0, dl_ebn0)
                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (pid, t, t_burst, rec.get("sarp"), bid, hexs, rec.get("country"),
+                        (tmp_pid, t, t_burst, rec.get("sarp"), bid, hexs, rec.get("country"),
                          1 if rec.get("long") else 0, 1 if rec.get("orbitography") else 0,
                          1 if rec.get("realtime") else 0, 1 if rec.get("latest") else 0,
                          rec.get("f_406_hz"), rec.get("pe_dbm"), rec.get("sno_dbhz"),
@@ -272,41 +280,129 @@ def ingest_files(con, files, dec406_tool, verbose=False):
         con.execute("INSERT OR REPLACE INTO ingest_state VALUES(?,?,?,?)", (ap, new_off, sz, int(time.time())))
     con.commit()
     if verbose or n_car or n_msg:
-        print(f"rollup: ingested {n_car} carrier, {n_msg} pds_msg records")
+        print(f"rollup: ingested {n_car} carrier, {n_msg} clean pds_msg records ({n_skip} noisy skipped)")
+
+
+def segment_passes(con):
+    """Segment real LEO satellite passes from locked carrier rows, ignoring stationary GEOSAR/local spurs."""
+    rows = con.execute("""SELECT t, pds_locked, doppler_hz, cn0_dbhz
+                          FROM carrier WHERE locked=1 ORDER BY t""").fetchall()
+    if not rows:
+        return
+
+    # 1. Group contiguous locked carrier runs (dt <= 12 s and no huge frequency jump)
+    runs = []
+    cur = [rows[0]]
+    for r in rows[1:]:
+        prev = cur[-1]
+        dt = r[0] - prev[0]
+        df = abs((r[2] or 0.0) - (prev[2] or 0.0))
+        if dt <= 12.0 and df < 3500.0:
+            cur.append(r)
+        else:
+            runs.append(cur)
+            cur = [r]
+    runs.append(cur)
+
+    # 2. Keep only genuine satellite runs: has PDS lock, OR >=15s with >=800 Hz Doppler sweep (not stationary spur!)
+    sat_pts = []
+    for run in runs:
+        has_pds = any(r[1] for r in run)
+        dops = [r[2] for r in run if r[2] is not None]
+        dop_span = (max(dops) - min(dops)) if len(dops) >= 2 else 0.0
+        dur = run[-1][0] - run[0][0]
+        if has_pds or (dur >= 15.0 and dop_span >= 800.0):
+            sat_pts.extend(run)
+
+    if not sat_pts:
+        return
+    sat_pts.sort(key=lambda r: r[0])
+
+    # 3. Merge satellite points within PASS_GAP_S into discrete passes
+    clusters = [[sat_pts[0]]]
+    for r in sat_pts[1:]:
+        if r[0] - clusters[-1][-1][0] <= PASS_GAP_S:
+            clusters[-1].append(r)
+        else:
+            clusters.append([r])
+
+    valid_clusters = [c for c in clusters if len(c) >= 15 or sum(1 for r in c if r[1]) >= 3]
+
+    # 4. Rebuild pass rows cleanly (fast, idempotent, stable 1..N pass IDs)
+    con.execute("UPDATE carrier SET pass_id=NULL")
+    con.execute("UPDATE pds_msgs SET pass_id = -id")
+    con.execute("DELETE FROM passes")
+    con.execute("DELETE FROM sqlite_sequence WHERE name='passes'")
+    con.execute("DELETE FROM geoloc")
+    for c in valid_clusters:
+        ts, te = c[0][0], c[-1][0]
+        cur = con.execute("INSERT INTO passes (t_start, t_end) VALUES (?, ?)", (ts, te))
+        pid = cur.lastrowid
+        # Assign carrier points belonging to this cluster
+        con.executemany("UPDATE carrier SET pass_id=? WHERE t=?", [(pid, r[0]) for r in c])
+        # Assign pds_msgs within [ts - 15, te + 15], deduplicating safely
+        mids = con.execute("SELECT id FROM pds_msgs WHERE t_rx >= ? AND t_rx <= ?", (ts - 15.0, te + 15.0)).fetchall()
+        for (mid,) in mids:
+            try:
+                con.execute("UPDATE pds_msgs SET pass_id=? WHERE id=?", (pid, mid))
+            except sqlite3.IntegrityError:
+                con.execute("DELETE FROM pds_msgs WHERE id=?", (mid,))
+    # Remove orphan pds_msgs not belonging to any real pass
+    con.execute("DELETE FROM pds_msgs WHERE pass_id <= 0")
+    con.commit()
 
 
 def update_passes_and_geoloc(con, sats, obs, verbose=False):
+    segment_passes(con)
     passes = con.execute("SELECT id, t_start, t_end, sat FROM passes ORDER BY t_start").fetchall()
     for pid, ts, te, old_sat in passes:
-        crows = con.execute("SELECT t, doppler_hz, cn0_dbhz, ebn0_db FROM carrier WHERE pass_id=? AND locked=1 ORDER BY t",
+        crows = con.execute("SELECT t, doppler_hz, cn0_dbhz, ebn0_db, pds_locked FROM carrier WHERE pass_id=? AND locked=1 ORDER BY t",
                             (pid,)).fetchall()
+        pds_pts = [(r[0], r[1]) for r in crows if r[4] and r[1] is not None]
+        id_pts = pds_pts if len(pds_pts) >= 5 else [(r[0], r[1]) for r in crows if r[1] is not None]
+
         sat_name, freq_off, dop_rms = old_sat, None, None
-        if crows and sats and obs is not None:
-            sat_name, freq_off, dop_rms = leosat.identify_pass([(r[0], r[1]) for r in crows], obs, sats)
+        if id_pts and sats and obs is not None:
+            sat_name, freq_off, dop_rms = leosat.identify_pass(id_pts, obs, sats)
 
         sat_obj = sats[sat_name]["sat"] if (sat_name and sat_name in sats) else None
         max_el = None
+        good_crows = []
         if sat_obj is not None and obs is not None:
             for r in crows:
                 st = leosat.sat_state(sat_obj, r[0])
                 if st is None:
                     continue
-                rng, _, el, az = leosat.look(st[0], st[1], obs)
+                rng, rr, el, az = leosat.look(st[0], st[1], obs)
+                pred_dop = -rr / leosat.C_KM_S * leosat.DOWNLINK_HZ
+                # Drop any stray off-Doppler spur point that happened to occur during the pass window
+                if freq_off is not None and r[1] is not None and abs((r[1] - pred_dop) - freq_off) > 2500.0:
+                    con.execute("UPDATE carrier SET pass_id=NULL WHERE t=?", (r[0],))
+                    continue
                 sla, slo, _ = leosat.subpoint(st[0])
                 if max_el is None or el > max_el:
                     max_el = el
                 con.execute("UPDATE carrier SET el=?, az=?, rng_km=?, sub_lat=?, sub_lon=? WHERE t=?",
                             (round(el, 2), round(az, 2), round(rng, 1), round(sla, 4), round(slo, 4), r[0]))
+                good_crows.append(r)
+        else:
+            good_crows = crows
 
-        cn0s = [r[2] for r in crows if r[2] is not None]
-        ebn0s = [r[3] for r in crows if r[3] is not None]
+        cn0s = [r[2] for r in good_crows if r[2] is not None and r[2] > 15.0]
+        pds_ebn0s = [r[3] for r in good_crows if r[4] and r[3] is not None]
+        ebn0s = pds_ebn0s if pds_ebn0s else [r[3] for r in good_crows if r[3] is not None and (r[2] or 0) >= 30.0]
 
-        # Calibrate SARP-3 time origin & resolve PB global burst timestamps
+        # Determine true SARP kind for this pass
+        expected_sarp = sats[sat_name]["sarp"] if (sat_name and sat_name in sats) else None
+        if expected_sarp:
+            # Drop rare cross-format false matches (e.g. 1 Cospas match inside a 3500-msg MetOp-B pass)
+            con.execute("DELETE FROM pds_msgs WHERE pass_id=? AND sarp != ?", (pid, expected_sarp))
+
         mrows = con.execute("""SELECT p.id, p.t_rx, p.sarp, p.bid, p.realtime, p.time_raw, p.time_par_ok,
                                       p.dop_par_ok, p.f_406_hz, f.lat, f.lon
                                FROM pds_msgs p LEFT JOIN frames f ON f.hex=p.hex
                                WHERE p.pass_id=?""", (pid,)).fetchall()
-        sarp_kind = mrows[0][2] if mrows else (sats[sat_name]["sarp"] if (sat_name and sat_name in sats) else None)
+        sarp_kind = expected_sarp or (mrows[0][2] if mrows else None)
         t0_mod = None
         if mrows and sarp_kind == "SARP-3":
             mdicts = [{"id": r[0], "t_rx": r[1], "bid": r[3], "realtime": r[4], "time_raw": r[5],
@@ -324,10 +420,12 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False):
         n_rt = sum(1 for r in mrows if r[4])
         n_pb = n_ok - n_rt
         n_uniq = len({r[3] for r in mrows})
-        con.execute("""UPDATE passes SET sat=?, sarp=?, max_el=?, max_cn0=?, med_cn0=?, max_ebn0=?,
+        t_start_clean = good_crows[0][0] if good_crows else ts
+        t_end_clean = good_crows[-1][0] if good_crows else te
+        con.execute("""UPDATE passes SET sat=?, sarp=?, t_start=?, t_end=?, max_el=?, max_cn0=?, med_cn0=?, max_ebn0=?,
                        freq_off_hz=?, dop_rms_hz=?, msgs_ok=?, msgs_rt=?, msgs_pb=?, uniq_beacons=?, sarp3_t0=?
                        WHERE id=?""",
-                    (sat_name, sarp_kind, max_el,
+                    (sat_name, sarp_kind, t_start_clean, t_end_clean, max_el,
                      max(cn0s) if cn0s else None, statistics.median(cn0s) if cn0s else None,
                      max(ebn0s) if ebn0s else None, freq_off, dop_rms,
                      n_ok, n_rt, n_pb, n_uniq, t0_mod, pid))
@@ -343,7 +441,6 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False):
             for bid, blist in by_bid.items():
                 if len(blist) < 3:
                     continue
-                # Split bursts into individual ~15 min satellite-over-beacon passes
                 blist.sort(key=lambda x: x[1])
                 clusters = [[blist[0]]]
                 for item in blist[1:]:
@@ -351,12 +448,11 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False):
                         clusters.append([item])
                     else:
                         clusters[-1].append(item)
-                # Solve the cluster with the most bursts
                 best_cl = max(clusters, key=len)
                 if len(best_cl) < 3:
                     continue
                 sol = leosat.geolocate_doppler([(x[1], x[2]) for x in best_cl], sat_obj)
-                if sol is None:
+                if sol is None or sol["quality"] == "poor" or sol["rms_hz"] > 35.0:
                     continue
                 t_lat, t_lon = best_cl[0][3], best_cl[0][4]
                 truth_km = leosat.haversine_km(sol["lat"], sol["lon"], t_lat, t_lon) if (t_lat is not None and t_lon is not None) else None
