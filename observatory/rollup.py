@@ -415,6 +415,12 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False, force=False):
                        "time_par_ok": r[6], "dop_par_ok": r[7], "f_406_hz": r[8], "lat": r[9], "lon": r[10]}
                       for r in mrows]
             t0_mod = leosat.calibrate_sarp3_time(mdicts, sat=sat_obj)
+            # Fallback: borrow recent calibrated SARP-3 clock origin from same satellite (20ms counter doesn't reset!)
+            if t0_mod is None and sat_name:
+                prev = con.execute("SELECT sarp3_t0 FROM passes WHERE sat=? AND sarp3_t0 IS NOT NULL ORDER BY ABS(t_start - ?) LIMIT 1",
+                                   (sat_name, ts)).fetchone()
+                if prev:
+                    t0_mod = prev[0]
             if t0_mod is not None:
                 for md in mdicts:
                     tb = leosat.resolve_sarp3_utc(md["t_rx"], md["time_raw"], t0_mod)

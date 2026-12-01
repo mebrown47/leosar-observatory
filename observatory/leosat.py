@@ -210,10 +210,18 @@ def calibrate_sarp3_time(msgs, sat=None):
 
     t0_coarse = None
     if rt_t0s:
-        # Circular median around first sample
-        ref = rt_t0s[0]
-        unwrapped = [ref + ((x - ref + 0.5 * SARP3_ROLLOVER_S) % SARP3_ROLLOVER_S - 0.5 * SARP3_ROLLOVER_S) for x in rt_t0s]
-        t0_coarse = statistics.median(unwrapped) % SARP3_ROLLOVER_S
+        # Robust circular mode: find the value with the most neighbors within +-60 s
+        # (immune to single-bit flips in Word 0's unprotected RT/PB flag!)
+        def cdist(a, b):
+            d = (a - b + 0.5 * SARP3_ROLLOVER_S) % SARP3_ROLLOVER_S - 0.5 * SARP3_ROLLOVER_S
+            return d
+        best_cluster = []
+        for cand in rt_t0s:
+            cl = [cand + cdist(x, cand) for x in rt_t0s if abs(cdist(x, cand)) <= 60.0]
+            if len(cl) > len(best_cluster):
+                best_cluster = cl
+        if len(best_cluster) >= 2:
+            t0_coarse = statistics.median(best_cluster) % SARP3_ROLLOVER_S
 
     # Optional sub-second Doppler-curve time refinement using known-position beacons in the pass
     if sat is not None and t0_coarse is not None:
