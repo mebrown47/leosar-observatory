@@ -281,6 +281,7 @@ def ingest_files(con, files, dec406_tool, verbose=False):
     con.commit()
     if verbose or n_car or n_msg:
         print(f"rollup: ingested {n_car} carrier, {n_msg} clean pds_msg records ({n_skip} noisy skipped)")
+    return n_car, n_msg
 
 
 def segment_passes(con):
@@ -352,9 +353,14 @@ def segment_passes(con):
     con.commit()
 
 
-def update_passes_and_geoloc(con, sats, obs, verbose=False):
-    segment_passes(con)
-    passes = con.execute("SELECT id, t_start, t_end, sat FROM passes ORDER BY t_start").fetchall()
+def update_passes_and_geoloc(con, sats, obs, verbose=False, force=False):
+    # Skip expensive re-segmentation/geolocation when nothing new arrived unless forced
+    has_passes = con.execute("SELECT COUNT(*) FROM passes").fetchone()[0] > 0
+    if force or not has_passes:
+        segment_passes(con)
+        passes = con.execute("SELECT id, t_start, t_end, sat FROM passes ORDER BY t_start").fetchall()
+    else:
+        passes = []
     for pid, ts, te, old_sat in passes:
         crows = con.execute("SELECT t, doppler_hz, cn0_dbhz, ebn0_db, pds_locked FROM carrier WHERE pass_id=? AND locked=1 ORDER BY t",
                             (pid,)).fetchall()
@@ -514,9 +520,11 @@ def main():
 
     con = sqlite3.connect(args.db, timeout=10)
     init_db(con)
-    ingest_files(con, files, args.dec406, verbose=args.verbose)
+    n_car, n_msg = ingest_files(con, files, args.dec406, verbose=args.verbose)
+    # Re-segment only when new messages or >=15 new carrier samples arrived (keeps idle 1-min runs <0.2s)
+    recent_new = (n_msg > 0) or (n_car >= 15)
     sats = leosat.load_tles(tle_path=args.tle, tle_dir=args.tle_dir, allow_fetch=not args.no_fetch)
-    update_passes_and_geoloc(con, sats, obs, verbose=args.verbose)
+    update_passes_and_geoloc(con, sats, obs, verbose=args.verbose, force=recent_new)
     con.close()
 
 
