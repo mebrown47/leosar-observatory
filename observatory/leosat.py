@@ -25,12 +25,12 @@ DOWNLINK_HZ = 1544.5e6
 UPLINK_NOM_HZ = 406.05e6
 SARP3_ROLLOVER_S = (1 << 23) * 0.020   # 167772.16 s (~46.603 h)
 
-# Active Cospas-Sarsat LEOSAR spacecraft (QARS 2026: MetOp-C does not carry SARSAT)
+# Active Cospas-Sarsat LEOSAR spacecraft (QARS 2026: MetOp-C does not carry SARSAT;
+# Meteor-M2 2 1544.5 MHz SARP is inactive)
 LEOSAR_CATNRS = {
     38771: ("SARSAT-13 (METOP-B)", "SARP-3", "EUMETSAT"),
     57166: ("COSPAS-15 (METEOR-M2 3)", "COSPAS-SARP-2", "Roscosmos"),
     59051: ("COSPAS-16 (METEOR-M2 4)", "COSPAS-SARP-2", "Roscosmos"),
-    44387: ("METEOR-M2 2", "COSPAS-SARP-2", "Roscosmos"),
 }
 
 CELESTRAK_GP = "https://celestrak.org/NORAD/elements/gp.php?CATNR={catnr}&FORMAT=tle"
@@ -371,15 +371,16 @@ def _solve3(A, b):
 
 def geolocate_doppler(obs_pts, sat):
     """
-    Single-satellite LEO Doppler geolocation from >=3 (t_utc, f_406_hz) points of one pass.
-    Solves both sides of the satellite ground track (primary + classic LEOLUT mirror image).
+    Single-satellite LEO Doppler geolocation from >=4 (t_utc, f_406_hz) points of one pass.
+    Requires >=4 bursts over >=120 s so the 3-parameter (lat, lon, f_tx) fit has at least one
+    degree of freedom to separate the true fix from its mirror image across the ground track.
     Returns dict or None.
     """
-    if sat is None or len(obs_pts) < 3:
+    if sat is None or len(obs_pts) < 4:
         return None
     pts = sorted(obs_pts, key=lambda x: x[0])
     span = pts[-1][0] - pts[0][0]
-    if span < 45.0 or span > 1500.0:
+    if span < 120.0 or span > 1500.0:
         return None
 
     states = []
@@ -389,7 +390,7 @@ def geolocate_doppler(obs_pts, sat):
         if st is not None:
             valid_pts.append((t, f))
             states.append(st)
-    if len(valid_pts) < 3:
+    if len(valid_pts) < 4:
         return None
 
     # Find midpoint sub-satellite point and heading to seed left/right cross-track guesses
@@ -430,8 +431,6 @@ def geolocate_doppler(obs_pts, sat):
 
     if len(valid_pts) >= 4 and span >= 120.0 and prim[3] < 25.0:
         qual = "good"
-    elif prim[3] < 80.0:
-        qual = "rough"
     else:
         qual = "poor"
 

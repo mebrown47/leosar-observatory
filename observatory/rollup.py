@@ -429,6 +429,11 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False, force=False):
             con.execute("UPDATE pds_msgs SET sat=? WHERE pass_id=?", (sat_name, pid))
 
         n_ok = len(mrows)
+        # Drop empty unattributed drifting-spur clusters rather than cluttering the passes table
+        if sat_name is None and n_ok == 0 and (obs is not None or not pds_pts):
+            con.execute("UPDATE carrier SET pass_id=NULL WHERE pass_id=?", (pid,))
+            con.execute("DELETE FROM passes WHERE id=?", (pid,))
+            continue
         n_rt = sum(1 for r in mrows if r[4])
         n_pb = n_ok - n_rt
         n_uniq = len({r[3] for r in mrows})
@@ -442,7 +447,7 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False, force=False):
                      max(ebn0s) if ebn0s else None, freq_off, dop_rms,
                      n_ok, n_rt, n_pb, n_uniq, t0_mod, pid))
 
-        # Single-satellite LEO Doppler geolocation for every beacon with >=3 bursts in this pass!
+        # Single-satellite LEO Doppler geolocation for every beacon with >=4 bursts in this pass
         if sat_obj is not None:
             by_bid = {}
             for r in con.execute("""SELECT p.bid, p.t_burst, p.f_406_hz, f.lat, f.lon
@@ -451,7 +456,7 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False, force=False):
                                  (pid,)).fetchall():
                 by_bid.setdefault(r[0], []).append(r)
             for bid, blist in by_bid.items():
-                if len(blist) < 3:
+                if len(blist) < 4:
                     continue
                 blist.sort(key=lambda x: x[1])
                 clusters = [[blist[0]]]
@@ -461,10 +466,10 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False, force=False):
                     else:
                         clusters[-1].append(item)
                 best_cl = max(clusters, key=len)
-                if len(best_cl) < 3:
+                if len(best_cl) < 4:
                     continue
                 sol = leosat.geolocate_doppler([(x[1], x[2]) for x in best_cl], sat_obj)
-                if sol is None or sol["quality"] == "poor" or sol["rms_hz"] > 35.0:
+                if sol is None or sol["quality"] != "good":
                     continue
                 t_lat, t_lon = best_cl[0][3], best_cl[0][4]
                 truth_km = leosat.haversine_km(sol["lat"], sol["lon"], t_lat, t_lon) if (t_lat is not None and t_lon is not None) else None
@@ -478,6 +483,12 @@ def update_passes_and_geoloc(con, sats, obs, verbose=False, force=False):
                 if verbose:
                     err_s = f" (truth err {truth_km:.1f} km)" if truth_km is not None else ""
                     print(f"  geoloc {bid} ({sol['quality']}): {sol['lat']:.3f}, {sol['lon']:.3f} rms={sol['rms_hz']:.2f} Hz n={sol['n_bursts']}{err_s}")
+
+    # Prune any legacy non-'good' geoloc rows or empty unattributed passes on idle ticks too
+    con.execute("DELETE FROM geoloc WHERE quality != 'good'")
+    if obs is not None:
+        con.execute("UPDATE carrier SET pass_id=NULL WHERE pass_id IN (SELECT id FROM passes WHERE sat IS NULL AND msgs_ok=0)")
+        con.execute("DELETE FROM passes WHERE sat IS NULL AND msgs_ok=0")
 
     # Refresh live satellite positions & upcoming passes
     if sats:
@@ -510,6 +521,7 @@ def main():
     ap.add_argument("--tle", help="Explicit TLE file path")
     ap.add_argument("--tle-dir", help="Directory to cache fetched LEOSAR TLEs")
     ap.add_argument("--no-fetch", action="store_true", help="Do not fetch TLEs over network")
+    ap.add_argument("--recompute", action="store_true", help="Force full pass re-segmentation and geolocation")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("files", nargs="*", help="Extra JSONL files to ingest")
     args = ap.parse_args()
@@ -520,8 +532,8 @@ def main():
         files.extend(glob.glob(os.path.join(args.archive, "leosar-*.jsonl.gz")))
 
     obs = None
-    if args.where:
-        la, lo = map(float, args.where.split(","))
+    if args.where and args.where.strip():
+        la, lo = map(float, args.where.strip().split(","))
         obs = leosat.ecef(la, lo, 0.0)
 
     con = sqlite3.connect(args.db, timeout=10)
@@ -530,7 +542,7 @@ def main():
     # Re-segment only when new messages or >=15 new carrier samples arrived (keeps idle 1-min runs <0.2s)
     recent_new = (n_msg > 0) or (n_car >= 15)
     sats = leosat.load_tles(tle_path=args.tle, tle_dir=args.tle_dir, allow_fetch=not args.no_fetch)
-    update_passes_and_geoloc(con, sats, obs, verbose=args.verbose, force=recent_new)
+    update_passes_and_geoloc(con, sats, obs, verbose=args.verbose, force=recent_new or args.recompute)
     con.close()
 
 

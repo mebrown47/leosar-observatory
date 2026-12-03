@@ -69,7 +69,7 @@ def build_overview(con, hours):
     geolocs = {}
     for r in con.execute("""SELECT bid, lat, lon, mirror_lat, mirror_lon, f_tx_hz, rms_hz,
                                    n_bursts, span_s, quality, truth_km
-                            FROM geoloc ORDER BY CASE quality WHEN 'good' THEN 0 WHEN 'rough' THEN 1 ELSE 2 END, rms_hz"""):
+                            FROM geoloc WHERE quality='good' ORDER BY rms_hz"""):
         if r[0] not in geolocs:
             geolocs[r[0]] = {
                 "lat": round(r[1], 4), "lon": round(r[2], 4),
@@ -126,7 +126,7 @@ def build_overview(con, hours):
             "msgs_total": tot_rt + tot_pb,
             "msgs_rt": tot_rt,
             "msgs_pb": tot_pb,
-            "geolocs": sum(1 for b in beacons if b["geoloc"] and b["geoloc"]["quality"] in ("good", "rough")),
+            "geolocs": sum(1 for b in beacons if b["geoloc"] and b["geoloc"]["quality"] == "good"),
             "with_gps": sum(1 for b in beacons if b["lat"] is not None),
         },
         "passes": passes,
@@ -180,7 +180,7 @@ def build_beacon_detail(con, bid):
     geos = []
     for g in con.execute("""SELECT pass_id, lat, lon, mirror_lat, mirror_lon, f_tx_hz, rms_hz,
                                    mirror_rms_hz, n_bursts, span_s, quality, truth_km
-                            FROM geoloc WHERE bid=? ORDER BY rms_hz""", (bid,)):
+                            FROM geoloc WHERE bid=? AND quality='good' ORDER BY rms_hz""", (bid,)):
         geos.append({
             "pass_id": g[0], "lat": round(g[1], 4), "lon": round(g[2], 4),
             "mirror_lat": None if g[3] is None else round(g[3], 4),
@@ -396,8 +396,8 @@ def main():
     DB_PATH = args.db
     PORT = args.port
     STATION = args.station
-    if args.where:
-        la, lo = map(float, args.where.split(","))
+    if args.where and args.where.strip():
+        la, lo = map(float, args.where.strip().split(","))
         WHERE = {"lat": la, "lon": lo}
     srv = ThreadingHTTPServer((args.host, PORT), Handler)
     print(f"LEOSAR Observatory listening on http://{args.host}:{PORT} (db={DB_PATH})")

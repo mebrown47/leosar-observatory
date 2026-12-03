@@ -174,9 +174,9 @@ static void usage(void) {
 		"  --start-utc VAL  Start time for file input (ISO-8601 or unix epoch seconds)\n"
 		"  --carrier-iv S   Carrier telemetry interval when locked (s), default 1.0 (0 = off)\n"
 		"  --archive DIR    Write daily DIR/leosar-YYYY-MM-DD.jsonl\n"
-		"  --udp HOST:PORT  Send JSONL records via UDP (comma-separated, up to 8)\n"
+		"  -u, --udp H:P    Send JSONL records via UDP (comma-separated, up to 8)\n"
 		"  -q               Suppress JSONL to stdout (use with --archive / --udp)\n"
-		"  -V               Print version and exit\n",
+		"  -V, --version    Print version and exit\n",
 		LEOSAR_VERSION);
 }
 
@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
 
 	enum {
 		OPT_AMP = 256, OPT_PPM, OPT_DC_NOTCH, OPT_MAX_DOP, OPT_ACQ_SNR,
-		OPT_PLL_BW, OPT_CHASE, OPT_START_UTC, OPT_CARRIER_IV, OPT_ARCHIVE, OPT_UDP
+		OPT_PLL_BW, OPT_CHASE, OPT_START_UTC, OPT_CARRIER_IV, OPT_ARCHIVE
 	};
 	static const struct option longopts[] = {
 		{"amp",        no_argument,       NULL, OPT_AMP},
@@ -213,12 +213,14 @@ int main(int argc, char **argv) {
 		{"start-utc",  required_argument, NULL, OPT_START_UTC},
 		{"carrier-iv", required_argument, NULL, OPT_CARRIER_IV},
 		{"archive",    required_argument, NULL, OPT_ARCHIVE},
-		{"udp",        required_argument, NULL, OPT_UDP},
+		{"udp",        required_argument, NULL, 'u'},
+		{"version",    no_argument,       NULL, 'V'},
+		{"help",       no_argument,       NULL, 'h'},
 		{0, 0, 0, 0}
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "i:f:s:c:d:g:bqVh", longopts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "i:f:s:c:d:g:u:bqVh", longopts, NULL)) != -1) {
 		switch (opt) {
 		case 'i': in_spec = optarg; break;
 		case 'f': fmt = iq_format_parse(optarg); if (fmt < 0) { fprintf(stderr, "Unknown format: %s\n", optarg); return 1; } break;
@@ -240,7 +242,7 @@ int main(int argc, char **argv) {
 		case OPT_START_UTC: start_utc_str = optarg; break;
 		case OPT_CARRIER_IV: carrier_iv = atof(optarg); break;
 		case OPT_ARCHIVE: archive_dir = optarg; break;
-		case OPT_UDP: if (out_add_udp(optarg)) return 1; break;
+		case 'u': if (out_add_udp(optarg)) return 1; break;
 		default: usage(); return 1;
 		}
 	}
